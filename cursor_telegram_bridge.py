@@ -594,6 +594,18 @@ def _record_poll_failure():
     time.sleep(poll_backoff_seconds(_POLL_FAIL_STREAK))
 
 
+# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
+# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
+# two methods accept the option; captions of photos and files have no link preview.
+LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def without_link_preview(method, params):
+    if method not in LINK_PREVIEW_METHODS:
+        return params
+    return {**params, "link_preview_options": '{"is_disabled": true}'}
+
+
 def tg(method, timeout=60, **params):
     long_poll = params.pop("long_poll_timeout", None)
     socket_timeout = timeout
@@ -602,7 +614,7 @@ def tg(method, timeout=60, **params):
         socket_timeout = max(float(timeout), float(long_poll) + GETUPDATES_SOCKET_SLACK_SEC)
     if DRY_RUN or not API:
         return {"ok": True, "result": []}
-    qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    qs = urllib.parse.urlencode({k: v for k, v in without_link_preview(method, params).items() if v is not None})
     url = f"{API}/{method}" + (f"?{qs}" if qs else "")
     try:
         with urllib.request.urlopen(url, timeout=socket_timeout) as r:
