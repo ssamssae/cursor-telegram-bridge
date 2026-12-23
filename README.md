@@ -13,6 +13,12 @@ Bridge](https://github.com/ssamssae/codex-telegram-bridge), and the [Grok
 Telegram Bridge](https://github.com/ssamssae/grok-telegram-bridge), but it does
 not share sessions or credentials with any of them.
 
+## New in 0.4.12
+
+Link previews are now off in every message the bridge sends. Telegram no longer
+opens a link in an answer on its own. Links still work. See the
+[release notes](RELEASE_NOTES-0.4.12.md).
+
 ## New in 0.4.11
 
 `/model` now builds its buttons from the models Cursor offers
