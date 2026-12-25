@@ -64,8 +64,9 @@ class FakeRun:
 
     def __init__(self, *, session_exists=False, first_window="0", clients="", pane_ttys="/dev/ttys008\n",
                  ps_text="", socket_path="", fail_new_session=False, screen="", service_state="active",
-                 linger="yes", launchctl_rc=0):
+                 linger="yes", launchctl_rc=0, version="2026.12.15-99da7c2"):
         self.calls = []
+        self.version = version
         self.session_exists = session_exists
         self.first_window = first_window
         self.clients = clients
@@ -100,6 +101,8 @@ class FakeRun:
             if "capture-pane" in cmd:
                 return completed(cmd, stdout=self.screen)
             return completed(cmd)
+        if cmd == [CURSOR, "--version"]:
+            return completed(cmd, stdout=self.version + "\n")
         if cmd[0] == "ps":
             return completed(cmd, stdout=self.ps_text)
         if cmd[0] == "systemctl" and "is-active" in cmd:
@@ -339,7 +342,19 @@ class AuthorPresetTests(SetupTestCase):
         rc, text, run, _api = self.run_setup(options)
         self.assertEqual(rc, 2, text)
         self.assertFalse(options.config_file.exists())
-        self.assertEqual(run.calls, [])
+        self.assertEqual([cmd for cmd in run.calls if cmd != [CURSOR, "--version"]], [])  # reading the version changes nothing
+
+    def test_grok_build_stops_setup_before_the_token_and_before_writing(self):
+        options = self.options(like_author=True)
+        self.save_token(options)
+        grok = FakeRun(version="grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]")
+        rc, text, run, api = self.run_setup(options, run=grok)
+        self.assertEqual(rc, 2, text)
+        self.assertIn("Grok Build", text)
+        self.assertIn("https://github.com/ssamssae/grok-telegram-bridge", text)
+        self.assertNotIn("Bot token", text)
+        self.assertFalse(options.config_file.exists())
+        self.assertEqual(run.calls, [[CURSOR, "--version"]])
 
     def test_author_preset_without_tmux_stops_before_writing(self):
         options = self.options(like_author=True)
@@ -348,7 +363,7 @@ class AuthorPresetTests(SetupTestCase):
         self.assertEqual(rc, 2, text)
         self.assertIn("tmux", text)
         self.assertFalse(options.config_file.exists())
-        self.assertEqual(run.calls, [])
+        self.assertEqual([cmd for cmd in run.calls if cmd != [CURSOR, "--version"]], [])  # reading the version changes nothing
 
     def test_plain_setup_without_tmux_keeps_the_headless_lane(self):
         options = self.options()
@@ -868,6 +883,18 @@ class DoctorTests(SetupTestCase):
         rc, text, _run, _api = self.doctor(self.install(), which=fake_which({"tmux": TMUX}))
         self.assertEqual(rc, 1, text)
         self.assertTrue(self.lines(text, "cursor-agent")[0].startswith("[fail]"), text)
+
+    def test_grok_build_under_the_cursor_agent_name_fails_with_a_way_out(self):
+        # A new install of cursor-agent is Grok Build. It never writes what this bridge reads.
+        grok = "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]"
+        rc, text, _run, _api = self.doctor(self.install(), run=FakeRun(session_exists=True, version=grok))
+        self.assertEqual(rc, 1, text)
+        line = self.lines(text, "cursor-agent")[0]
+        self.assertTrue(line.startswith("[fail]"), text)
+        self.assertIn("grok-telegram-bridge", line)
+        for old in ("2026.12.15-99da7c2", ""):
+            rc, text, _run, _api = self.doctor(self.install(), run=FakeRun(session_exists=True, version=old))
+            self.assertTrue(self.lines(text, "cursor-agent")[0].startswith("[ok]"), text)
 
     def test_cursor_in_the_session_is_ok_and_cursor_on_another_terminal_warns_with_cursor_tg(self):
         run = FakeRun(session_exists=True, pane_ttys="/dev/ttys008\n", ps_text=OutsideSessionTests.PS)

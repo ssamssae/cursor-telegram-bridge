@@ -2,10 +2,20 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/cursor-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **보안 업데이트(0.4.13):** 0.4.12까지는 Cursor가 허가나 질문을 띄운 동안 보낸 글이 그 창에 대신 답할 수 있었습니다. 파일을 새 판으로 바꾸고 브릿지를 다시 켜 주세요.
+
+> **처음이신가요? Cursor의 명령줄 도구는 이제 Grok Build입니다.** [2026년 11월 30일에 이름이 바뀌었고](https://grok.com/news/cursor-is-now-grok-build), 지금 `cursor-agent`를 새로 설치하면 Grok Build가 깔립니다. 이 브릿지는 옛 Cursor CLI를 계속 쓰는 분을 위한 것입니다. Grok Build의 답은 읽지 못합니다. Grok Build에서는 [Grok Telegram Bridge](https://github.com/ssamssae/grok-telegram-bridge)나 [통합 브릿지](https://github.com/ssamssae/unified-bridge)를 써 주세요. 이 브릿지는 이번 판을 마지막으로 할 계획입니다.
+
 > **합친 판이 나왔어요:** 텔레그램·슬랙·디스코드와 여러 AI를 한 프로그램에서 쓰는 [통합 브릿지](https://github.com/ssamssae/unified-bridge)를 공개했어요. 이 브릿지는 그대로 쓸 수 있어요.
 
 텔레그램의 본인 전용 봇으로 컴퓨터의 Cursor에 메시지를 보내고 답변을 받습니다.
 브릿지 언어는 한국어·영어 중 고를 수 있습니다. AI 답변의 언어와 모델 설정은 별개입니다.
+
+## 0.4.13 변경 사항
+
+폰에서 보낸 글이 Cursor 화면에 떠 있는 허가나 질문에 대신 답하지 않습니다.
+브릿지가 글을 붙이기 전과 Enter를 누르기 전에 화면을 봅니다. 창이 떠 있으면 글은 기다리고, 안내가 한 번 옵니다. 창에 답하면 그 글이 한 번 들어갑니다.
+`CUB_SUBMIT_SCREEN_GUARD=0`으로 이 확인을 끌 수 있습니다. [릴리스 노트](RELEASE_NOTES-0.4.13.md)를 참고하세요.
 
 ## 0.4.12 변경 사항
 
