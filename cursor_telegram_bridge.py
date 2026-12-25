@@ -109,6 +109,9 @@ except (TypeError, ValueError):
     TUI_LATE_SUBMIT_GRACE = 5.0
 if TUI_LATE_SUBMIT_GRACE < 0:
     TUI_LATE_SUBMIT_GRACE = 5.0
+# T-261225-086: 0 이면 붙이기 앞과 첫 제출키 앞에서 창·입력칸을 확인하지 않는다. 커서가 입력칸 모양을 바꿔
+# 확인이 늘 실패할 때 쓰는 비상 스위치다.
+SUBMIT_SCREEN_GUARD = bool_env("CUB_SUBMIT_SCREEN_GUARD", True)
 TUI_POLL_INTERVAL = float_env("CUB_TUI_POLL_INTERVAL", 0.5)
 TUI_PASTE_RESOLVE_SEC = float_env("CUB_TUI_PASTE_RESOLVE_SEC", 3.0)
 # paste 토큰이 옛 일기장 마지막 user 와 같아도, job 시작 전 mtime 은 후보에서 뺀다.
@@ -257,6 +260,12 @@ SEND_NOW_CLOSE_TICKS = 3
 # T-261013-034: Claude keeps such a message queued. Cursor drops it, so it must say so.
 BLOCKED_BY_PROMPT_NOTICE = ("커서 화면에 승인 또는 선택 창이 떠 있어 방금 메시지를 넣지 못했습니다. "
                             "창을 처리한 뒤 같은 메시지를 다시 보내 주세요.")
+# T-261225-086: 막힌 글이 대기열에 남아 있을 때의 안내다. 위 안내를 쓰면 사용자가 다시 보내 두 번 들어간다.
+HELD_BY_PROMPT_NOTICE = {
+    "ko": "커서가 창의 답을 기다리고 있습니다. 창에 먼저 답해 주세요. 방금 메시지는 창이 닫히면 넣겠습니다.",
+    "en": "Cursor is waiting for an answer on its screen. Answer that first. "
+          "Your message goes in once the screen closes.",
+}
 # sol-260901-0854 — 폰에는 사람용 모델 답 1~2줄만. TUI/세션 원문·마커 금지.
 # 0 = 줄 수 제한 없음(Claude·Grok 브릿지와 동일 — 모델 발화 전문을 보낸다. 길이 분할은
 # 발신 래퍼가 4096 단위로 한다). 2026-09-04 11:4x 「장난해?」— 진행 보고가 2줄에서
@@ -594,9 +603,250 @@ def _record_poll_failure():
     time.sleep(poll_backoff_seconds(_POLL_FAIL_STREAK))
 
 
-# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
-# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
-# two methods accept the option; captions of photos and files have no link preview.
+# T-261206-147: 429 공유 쿨다운(flood gate). 글 발신은 공유 발신기 경유라 공유 스탬프
+# (scripts/lib/telegram_send_throttle.py)로 덮이지만, tg() 직송 길(입력 중 표시·버튼 고치기·
+# 알림 삭제·카드 고정)은 스탬프 밖이라 차단 중에도 같은 봇을 계속 때렸다(입력 중 표시는 4초마다).
+# 기존 스탬프(cooldown_arm/cooldown_active)를 같이 쓴다 — 새 스탬프 형식은 만들지 않는다.
+# 끄기: CURSOR_BRIDGE_FLOOD_GATE=0 (예전 동작). 관문은 main() 에서만 켠다.
+FLOOD_GATE_ENV = "CURSOR_BRIDGE_FLOOD_GATE"
+FLOOD_GATE_MARGIN_SECONDS = 2.0
+# 이 초를 넘는 retry_after 는 자지 않고 바로 돌려준다. 이하는 기다렸다 다시 부른다.
+FLOOD_GATE_WAIT_CAP_SECONDS = 61.0
+FLOOD_GATE_MAX_WAITS = 2
+# 공유 쿨다운을 보지 않는 길: 수신(getUpdates 는 자기 retry_after 대로)·파일 메타 조회·버튼 응답.
+FLOOD_GATE_EXEMPT_METHODS = frozenset({"getUpdates", "getFile", "answerCallbackQuery"})
+# 기다렸다 다시 부르지 않는 길: 입력 중 표시는 4초 뒤 다음 틱이 온다.
+FLOOD_GATE_NO_RETRY_METHODS = frozenset({"sendChatAction"})
+# 쿨다운 만기 뒤 보관분(최종 답·승인 카드)을 한 통씩 내보내는 간격과, 그 감속을 유지하는 시간.
+FLOOD_GATE_DRAIN_INTERVAL_SECONDS = 5.0
+FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS = 15.0
+FLOOD_GATE_DRAIN_QUIET_LONG_SECONDS = 90.0
+FLOOD_GATE_POLL_SLICE_SECONDS = 30.0
+# 정책 파일을 못 읽을 때만 쓰는 브릿지 전용 키(env 이름 꼴의 문자열일 뿐, 값을 읽지 않는다).
+FLOOD_GATE_FALLBACK_KEY = "CUB_BOT_TOKEN"
+# 빈 목록 = 공유 쿨다운 꺼짐(예전 동작). 제자리에서 고치지 않는다 — 켤 때는 새 목록을 넣는다.
+_FLOOD_GATE_KEYS = []
+_FLOOD_GATE_THROTTLE = None
+_FLOOD_GATE_LOCK = threading.Lock()
+_FLOOD_GATE_STATE = {
+    "blocked": False,
+    "blocked_long": False,
+    "drain_active": False,
+    "drain_quiet": FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS,
+    "drain_mark": 0.0,
+    "drain_next": 0.0,
+    "logged": {},
+}
+
+
+def flood_gate_env_enabled():
+    return (os.environ.get(FLOOD_GATE_ENV) or "").strip() != "0"
+
+
+def flood_gate_throttle_module():
+    """공유 스탬프 모듈을 늦게 싣는다. 없거나 깨졌으면 None — 브릿지는 예전 동작으로 돈다."""
+    global _FLOOD_GATE_THROTTLE
+    if _FLOOD_GATE_THROTTLE is None:
+        try:
+            path = os.path.join(SCRIPT_DIR, "lib", "telegram_send_throttle.py")
+            spec = importlib.util.spec_from_file_location("telegram_send_throttle", path)
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _FLOOD_GATE_THROTTLE = module
+        except Exception:  # noqa: BLE001 — 감속기 부재가 브릿지를 죽이면 안 된다
+            return None
+    return _FLOOD_GATE_THROTTLE
+
+
+def cursor_flood_gate_keys(node):
+    """이 노드 커서 봇에 공유 발신기가 쓰는 route["token_env"] 문자열 (토큰값 아님, env 이름).
+
+    발신기 경로 규칙(Routes.token_env, engine=cursor)과 같은 규칙: 노드별 cursor_bot_token_env,
+    없으면 패턴(CURSOR_BOT_TOKEN_<NODE_KEY>). 정책 파일을 못 읽거나 노드를 못 찾으면
+    브릿지 전용 키만 남는다 — 그때는 직송 길끼리만 멈추고 공유 발신기와는 스탬프가 갈린다.
+    """
+    policy_path = os.environ.get("CUB_ROUTES_POLICY_JSON") or os.path.join(
+        os.path.dirname(SCRIPT_DIR), "policy", "routes.json"
+    )
+    primary = ""
+    try:
+        with open(policy_path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        telegram = payload.get("telegram") or {}
+        nodes = payload.get("nodes") or {}
+        wanted = str(node or "").strip().lower()
+        cfg = nodes.get(node) or {}
+        if not cfg and wanted:
+            for key, candidate in nodes.items():
+                if not isinstance(candidate, dict):
+                    continue
+                names = {
+                    str(key).lower(),
+                    str(candidate.get("node_key") or "").lower(),
+                    str(candidate.get("ssh_alias") or "").lower(),
+                }
+                names.update(str(alias).lower() for alias in (candidate.get("aliases") or []))
+                if wanted in names:
+                    cfg = candidate
+                    break
+        pattern = str(telegram.get("bot_token_env_pattern_cursor") or "CURSOR_BOT_TOKEN_<NODE_KEY>")
+        node_key = str(cfg.get("node_key") or "").upper()
+        primary = str(cfg.get("cursor_bot_token_env") or "") or (
+            pattern.replace("<NODE_KEY>", node_key) if node_key else ""
+        )
+    except Exception:  # noqa: BLE001
+        primary = ""
+    return [primary or FLOOD_GATE_FALLBACK_KEY]
+
+
+def enable_shared_flood_gate(node=None):
+    """공유 스탬프를 켠다. CURSOR_BRIDGE_FLOOD_GATE=0 이거나 감속기 모듈이 없으면 꺼진 채(예전 동작)."""
+    global _FLOOD_GATE_KEYS
+    _FLOOD_GATE_KEYS = []
+    if not flood_gate_env_enabled():
+        return False
+    if flood_gate_throttle_module() is None:
+        print(f"{LOG_KEY} flood gate 꺼짐: telegram_send_throttle 못 읽음", file=sys.stderr)
+        return False
+    _FLOOD_GATE_KEYS = cursor_flood_gate_keys(NODE_KEY if node is None else node)
+    return bool(_FLOOD_GATE_KEYS)
+
+
+def flood_gate_remaining():
+    """공유 쿨다운이 남은 초. 0 = 보내도 된다. 관문이 꺼져 있으면 늘 0."""
+    if not _FLOOD_GATE_KEYS:
+        return 0.0
+    throttle = flood_gate_throttle_module()
+    if throttle is None:
+        return 0.0
+    # 대화방 키 + 봇 키를 같이 보는 cooldown_active(읽기 전용)가 있으면 그것, 없으면 예전 판독기.
+    reader = getattr(throttle, "cooldown_active", None) or getattr(throttle, "cooldown_remaining", None)
+    if reader is None:
+        return 0.0
+    longest = 0.0
+    for key in _FLOOD_GATE_KEYS:
+        try:
+            left = reader(key, str(CHAT_ID))
+        except Exception:  # noqa: BLE001 — 스탬프 읽기 실패는 통과(fail-open)
+            left = None
+        if left is not None and left > longest:
+            longest = float(left)
+    return longest
+
+
+def _flood_gate_arm(retry_after):
+    """429 를 받았다 — 같은 봇을 겨누는 다른 발신 프로세스(공유 발신기 등)도 멈추게 한다."""
+    throttle = flood_gate_throttle_module()
+    if throttle is None:
+        return
+    seconds = max(0.0, float(retry_after)) + FLOOD_GATE_MARGIN_SECONDS
+    for key in _FLOOD_GATE_KEYS:
+        try:
+            throttle.cooldown_arm(key, str(CHAT_ID), seconds)
+        except Exception as exc:  # noqa: BLE001
+            print(f"{LOG_KEY} flood gate 스탬프 실패: {type(exc).__name__}", file=sys.stderr)
+
+
+def _flood_gate_note_blocked(remaining):
+    with _FLOOD_GATE_LOCK:
+        _FLOOD_GATE_STATE["blocked"] = True
+        if remaining > FLOOD_GATE_WAIT_CAP_SECONDS + FLOOD_GATE_MARGIN_SECONDS:
+            _FLOOD_GATE_STATE["blocked_long"] = True
+
+
+def _flood_gate_log_drop(what, remaining):
+    """쿨다운 중 버린 호출 로그. 같은 길은 1분에 1줄(입력 중 표시가 4초마다 온다)."""
+    now = time.monotonic()
+    with _FLOOD_GATE_LOCK:
+        logged = _FLOOD_GATE_STATE["logged"]
+        last = logged.get(what)
+        if last is not None and now - last < 60:
+            return
+        logged[what] = now
+    print(f"{LOG_KEY} {what} 버림: flood 쿨다운 {remaining:.0f}s 남음", file=sys.stderr)
+
+
+def _flood_retry_after(exc, default=3.0):
+    """429 응답에서 대기 초: body JSON parameters.retry_after → Retry-After 헤더 → default."""
+    try:
+        payload = json.loads(exc.read().decode("utf-8", errors="replace"))
+        value = (payload.get("parameters") or {}).get("retry_after")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            return float(value)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        raw = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
+        if raw is not None:
+            return max(0.0, float(raw))
+    except Exception:  # noqa: BLE001
+        pass
+    return default
+
+
+def _flood_drain_pass(what, *, droppable):
+    """쿨다운이 풀린 직후의 감속. True = 보내도 된다.
+
+    막혀 있던 동안 미뤄진 보관분(영수증 없는 최종 답·다시 띄울 승인 카드)이 만기와 동시에
+    몰려 나가면 곧바로 다시 429 다. 보관분은 5초 간격으로 한 통씩 내보내고, 그동안
+    진행 고치기 같은 버려도 되는 호출은 버린다.
+    """
+    if not _FLOOD_GATE_KEYS:
+        return True
+    state = _FLOOD_GATE_STATE
+    with _FLOOD_GATE_LOCK:
+        now = time.monotonic()
+        if state["blocked"]:
+            state["drain_quiet"] = (
+                FLOOD_GATE_DRAIN_QUIET_LONG_SECONDS
+                if state["blocked_long"]
+                else FLOOD_GATE_DRAIN_QUIET_SHORT_SECONDS
+            )
+            state["blocked"] = False
+            state["blocked_long"] = False
+            state["drain_active"] = True
+            state["drain_mark"] = now
+            state["drain_next"] = now
+            state["logged"] = {}
+        if not state["drain_active"]:
+            return True
+        if now - state["drain_mark"] >= state["drain_quiet"]:
+            state["drain_active"] = False
+            return True
+        if droppable:
+            wait = 0.0
+        else:
+            slot = max(now, state["drain_next"])
+            state["drain_next"] = slot + FLOOD_GATE_DRAIN_INTERVAL_SECONDS
+            state["drain_mark"] = slot
+            wait = slot - now
+    if droppable:
+        print(f"{LOG_KEY} {what} 버림: flood 쿨다운 뒤 보관분 내보내는 중", file=sys.stderr)
+        return False
+    if wait > 0:
+        print(f"{LOG_KEY} {what} {wait:.0f}s 뒤로: flood 쿨다운 뒤 보관분 내보내는 중", file=sys.stderr)
+        time.sleep(wait)
+    return True
+
+
+def _poll_flood_wait(retry_after):
+    """getUpdates 429: 자기 retry_after 대로 쉰다. 실패 연속 계수(재시작)에는 넣지 않는다 —
+    차단 중 10분마다 다시 떠서 기동 호출로 같은 봇을 또 때리는 일을 막는다."""
+    deadline = time.monotonic() + max(0.0, float(retry_after)) + FLOOD_GATE_MARGIN_SECONDS
+    print(f"{LOG_KEY} getUpdates 429 retry_after={float(retry_after):.0f}s — 그만큼 쉰다", file=sys.stderr)
+    health_mark(last_poll_at=time.time(), poll_flood_until=time.time() + float(retry_after))
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, FLOOD_GATE_POLL_SLICE_SECONDS))
+
+
+# T-261224-015: 글 속 주소를 텔레그램 서버가 미리보기로 열지 않게 한다. 숨은 글에 속은 AI 가 비밀을 넣은
+#   주소를 답에 적으면, 아무도 누르지 않아도 그 비밀이 새어 나간다. 이 칸은 아래 두 메서드만 받는다
+#   (사진·파일 설명에는 미리보기가 없다). 보관함·버스·원장의 값은 그대로 두고 나가기 직전에만 붙인다.
 LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
 
 
@@ -614,14 +864,54 @@ def tg(method, timeout=60, **params):
         socket_timeout = max(float(timeout), float(long_poll) + GETUPDATES_SOCKET_SLACK_SEC)
     if DRY_RUN or not API:
         return {"ok": True, "result": []}
+    gate = bool(_FLOOD_GATE_KEYS)
+    gated = gate and method not in FLOOD_GATE_EXEMPT_METHODS
+    if gated:
+        # 직송 길은 전부 버려도 되는 호출(입력 중 표시·버튼 고치기·삭제·고정)이다 — 보관하지 않는다.
+        remaining = flood_gate_remaining()
+        if remaining > 0:
+            _flood_gate_note_blocked(remaining)
+            _flood_gate_log_drop(f"tg {method}", remaining)
+            return {}
     qs = urllib.parse.urlencode({k: v for k, v in without_link_preview(method, params).items() if v is not None})
     url = f"{API}/{method}" + (f"?{qs}" if qs else "")
-    try:
-        with urllib.request.urlopen(url, timeout=socket_timeout) as r:
-            return json.loads(r.read().decode())
-    except Exception as exc:  # noqa: BLE001
-        print(f"{LOG_KEY} tg {method} 실패: {_safe_failure_text(exc)}", file=sys.stderr)
-        return {}
+    flood_waits = 0
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=socket_timeout) as r:
+                return json.loads(r.read().decode())
+        except Exception as exc:  # noqa: BLE001
+            if gate and getattr(exc, "code", None) == 429:
+                retry_after = _flood_retry_after(exc)
+                failed = {"ok": False, "error_code": 429, "retry_after": retry_after}
+                if not gated:
+                    # getUpdates 는 폴러가 자기 retry_after 대로 쉰다. 버튼 응답·파일 조회는 자지 않는다.
+                    print(f"{LOG_KEY} tg {method} 429 retry_after={retry_after:.0f}s", file=sys.stderr)
+                    return failed
+                # 짧은 429 도 스탬프를 남긴다 — 공유 발신기가 그 사이 같은 봇을 때리지 않게.
+                _flood_gate_arm(retry_after)
+                _flood_gate_note_blocked(retry_after + FLOOD_GATE_MARGIN_SECONDS)
+                if (
+                    retry_after > FLOOD_GATE_WAIT_CAP_SECONDS
+                    or method in FLOOD_GATE_NO_RETRY_METHODS
+                    or flood_waits >= FLOOD_GATE_MAX_WAITS
+                ):
+                    print(
+                        f"{LOG_KEY} tg {method} 429 retry_after={retry_after:.0f}s — 기다리지 않고 돌려준다",
+                        file=sys.stderr,
+                    )
+                    return failed
+                flood_waits += 1
+                wait = retry_after + FLOOD_GATE_MARGIN_SECONDS
+                print(
+                    f"{LOG_KEY} tg {method} 429 — {wait:.0f}s 기다렸다 다시 "
+                    f"({flood_waits}/{FLOOD_GATE_MAX_WAITS})",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+                continue
+            print(f"{LOG_KEY} tg {method} 실패: {_safe_failure_text(exc)}", file=sys.stderr)
+            return {}
 
 
 def _tmux(*args, input_text=None):
@@ -961,6 +1251,324 @@ def _tui_choice_signature(screen):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
 
 
+# ── 키가 창에 닿는가 (T-261225-086) ─────────────────────────────────────────
+# 위의 승인·선택 판정은 폰 버튼용이라 `Approval 1 of N` 이 있는 화면만 승인으로 본다. 저장소의 커서 2026.12.04
+# 실물 화면에서 창이 하나뿐인 허가와 질문 카드는 그 줄이 없다. 키를 넣어도 되는지는 아래로 따로 정한다.
+#   1. 창이 떠 있으면 붙이지 않고 키도 넣지 않는다.
+#   2. 첫 제출키는 붙인 글이 입력칸에 보일 때만 친다.
+#   3. 막힌 글은 대기열 맨 앞에 남고, 창이 닫힌 뒤 한 번 들어간다.
+# 입력칸은 두 모양이다: 화살표(→) 줄, 그리고 cursor-agent 가 그록을 가리키는 컴퓨터의 상자(╭ │ ❯ ╰).
+# 둘 다 안 보이는 모르는 화면에서는 Space 없이 붙이고, 우리 글이 화면에 새로 나타날 때만 친다. 입력칸이 보이다가
+# 사라졌으면 창이 그 자리에 뜬 것이므로 치지 않는다. 화면을 본 뒤 키가 닿기까지의 짧은 틈에 뜬 창은 막지 못한다.
+_DIALOG_HEAD_RE = re.compile(
+    r"^[^\w\n]*(?:(?:Run this command(?: outside the sandbox)?|Run this MCP tool|Delete this file"
+    r"|Write to this file|Read this file|Allow this web search|Allow this web fetch|Proceed with this edit)\?"
+    r"|Question \d+ of \d+)[^\w\n]*$"
+)
+# 고른 보기도 입력칸처럼 화살표로 시작한다. 보기는 누를 키로 끝난다.
+_DIALOG_KEY_RE = re.compile(r"\((?:shift\+tab|tab|enter|esc|\w)(?: or (?:esc|\w))*\)\W*$", re.IGNORECASE)
+# 입력칸 모양이지만 다른 것을 묻는 칸. 여기에 낸 글은 새 메시지가 아니다.
+_DIALOG_HINTS = ("waiting for decision (y/n", "approve mode switch (y/n", "answer questions (enter",
+                 "tell the agent what to do instead (enter")
+_COMPOSE_ROW_RE = re.compile(r"^ {0,3}(?:→|->)(?: (.*)|)$")
+_COMPOSE_STOP_HINT_RE = re.compile(r"\s{2,}(?:ctrl\+c|ctrl-c|⌃c) to stop\s*$", re.IGNORECASE)
+_COMPOSE_BOTTOM_RE = re.compile(r"^\s*▀{3,}")
+# 상자 입력칸을 쓰는 화면의 허가·질문 카드. 입력칸을 밀어내고 그 자리에 굵은 세로줄로 보기를 그린다.
+_CARD_OPTION_RE = re.compile(r"^\s*┃\s+(?:\w\s+)?(?:\([○●]\)|\[[^\]]\])\s")
+_BLANKS_RE = re.compile(r"[\s\u200b-\u200d\u2060\ufe0e\ufe0f\ufeff]+")
+_COMPOSE_CHIP_RE = re.compile(r"\[(?:Image|Pasted)[^\]\n]*\]")  # 사진 길 등은 이 한 조각으로 그려진다
+_COMPOSE_WAIT_TRIES = 30  # 0.1초마다
+_COMPOSE_GONE_TRIES = 5  # 0.1초마다
+_COMPOSE_TAIL = 12  # 긴 글은 끝 몇 줄만 보인다
+_DIALOG_HOLD_POLL_SEC = 0.5
+_HELD_TRIES_MAX = 3
+# 막혀서 아직 못 낸 글 하나. {"text", "pasted": 붙인 조각 수, "submitted": 제출키를 쳤는가, "tries",
+# "unseen": 모르는 화면에 붙였는데 글이 안 나타났다, "chips": 붙이기 앞에 입력칸에 있던 [Pasted …] 표시 수}
+_TUI_HELD = {}
+# 안내를 이미 보낸 창. 같은 창에는 한 번만 보낸다.
+_DIALOG_TOLD = {}
+
+
+class TuiDialogBlocked(RuntimeError):
+    """창이 떠 있거나 우리 글이 입력칸에 안 보여 키를 넣지 않았다. submitted=True 는 제출키를 친 뒤에 창을 본 것이다."""
+
+    def __init__(self, reason, *, submitted=False):
+        super().__init__(reason)
+        self.submitted = submitted
+
+
+def _squash(text):
+    """줄바꿈 자리와 안 보이는 글자는 화면이 정하므로 빼고 견준다."""
+    return _BLANKS_RE.sub("", text or "")
+
+
+def _tui_is_dialog_option(lines, index, ours):
+    """화살표 줄이 창의 보기인가. `(y)` 로 끝나는 사용자 글을 보기로 읽지 않게 이웃 줄까지 본다."""
+    if not _DIALOG_KEY_RE.search(lines[index]):
+        return False
+    if ours and _squash(_COMPOSE_ROW_RE.match(lines[index]).group(1)) in ours:
+        return False
+    if any(_DIALOG_KEY_RE.search(line) for line in lines[max(0, index - 1):index] + lines[index + 1:index + 2]):
+        return True
+    for line in reversed(lines[:index]):
+        if not line.strip():
+            return False
+        if _DIALOG_HEAD_RE.match(line):
+            return True
+    return False
+
+
+def _tui_is_card(lines):
+    return sum(bool(_CARD_OPTION_RE.match(line)) for line in lines) >= 2
+
+
+def _tui_box_composer(lines):
+    """맨 아래의 온전한 상자 입력칸. (아랫줄 번호, 글의 줄들). 없으면 (-1, [])."""
+    rows = [line.strip() for line in lines]
+    bottom = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].startswith("╰")), 0)
+    top = bottom
+    while top and rows[top - 1].startswith("│"):
+        top -= 1
+    if not top or top == bottom or not rows[top - 1].startswith("╭"):
+        return -1, []
+    below = [row for row in rows[bottom + 1:] if row]
+    # 상자 아래에 카드가 있거나 글이 이어지면 입력칸이 아니라 대화에 그려진 상자다.
+    if any(row.startswith("┃") for row in below) or not rows[top].startswith("│ ❯") and len(below) > 1:
+        return -1, []
+    text = [row[1:].removesuffix("│").strip() for row in rows[top:bottom]]
+    text[0] = text[0].removeprefix("❯").strip()
+    return bottom, text  # box composer
+
+
+def _tui_submit_view(screen, ours=""):
+    """지금 키가 어디에 닿는가. (종류, 입력칸 글)
+
+    blank = 견줄 화면이 없다 · dialog = 창 · composer = 입력칸 · unknown = 입력칸이 안 보이는 모르는 화면.
+    ours = 우리가 붙인 글. 그 글에 든 창 문구를 창으로 읽지 않는다.
+    """
+    lines = [line.replace("\u00a0", " ").rstrip() for line in (screen or "").splitlines()]
+    if not any(lines):
+        return "blank", ""
+    if _tui_pane_shows_model_picker(screen):
+        return "dialog", ""
+    ours = _squash(ours)
+    top, menu = None, ""
+    bottom, box = _tui_box_composer(lines)
+    for index in range(len(lines) - 1, bottom, -1):
+        row = _COMPOSE_ROW_RE.match(lines[index])
+        if not row:
+            continue
+        value = (row.group(1) or "").strip()
+        if re.match(r"^/[^\s]+\s{2,}\S", value):
+            menu = menu or value.split()[0]  # 명령 목록에서 고른 줄
+            continue
+        if _tui_is_dialog_option(lines, index, ours):
+            return "dialog", ""
+        top = index
+        break
+    # 입력칸이 어디서 끝나는지 모를 때, 우리 글에 든 줄은 창으로 세지 않는다.
+    others = [line for line in lines[(bottom if top is None else top) + 1:]
+              if not line or _squash(line).strip("│┃❯") not in ours]
+    if top is None:
+        tail = "\n".join(others)
+        if (any(_DIALOG_HEAD_RE.match(line) for line in others) or _tui_pane_shows_approval_overlay(tail)
+                or _tui_pane_shows_choice_menu(tail) or _tui_is_card(others)):  # card
+            return "dialog", ""
+        if not box:
+            return ("composer", menu) if menu else ("unknown", "")
+        first, rest = box[0], box[1:]
+    else:
+        bottom = next((i for i in range(top, len(lines)) if _COMPOSE_BOTTOM_RE.match(lines[i])), None)
+        tail = lines[bottom + 1:] if bottom else others  # 테두리가 없는 터미널도 있다
+        if (any(_DIALOG_HEAD_RE.match(line) for line in tail)
+                or _tui_pane_shows_choice_menu("\n".join(tail)) or _tui_is_card(tail)):
+            return "dialog", ""
+        first, rest = _COMPOSE_ROW_RE.match(lines[top]).group(1) or "", lines[top + 1:bottom]
+    first = _COMPOSE_STOP_HINT_RE.sub("", first).strip()
+    if first.lower().startswith(_DIALOG_HINTS):
+        return "dialog", ""
+    if ((first.lower().startswith(("add a follow-up", "plan, search")) or box and first == "Build anything")
+            and not (ours and _squash(first) in ours)):
+        return "composer", ""
+    return "composer", "\n".join([first, *(line.strip() for line in rest)]).strip()
+
+
+def _tui_dialog_open(screen):
+    """지금 키를 넣으면 창에 닿는가. 모르는 화면은 붙인 글이 사라진 적이 있을 때만 창으로 본다."""
+    if not SUBMIT_SCREEN_GUARD:
+        return _tui_pane_shows_approval_overlay(screen) or _tui_pane_shows_choice_menu(screen)
+    kind = _tui_submit_view(screen)[0]
+    return kind == "dialog" or kind == "unknown" and bool(_TUI_HELD.get("unseen"))
+
+
+def _tui_newly_drawn(screen, before, payload):
+    """모르는 화면에 우리 글이 새로 그려졌는가. 창은 붙인 글을 삼키므로 나타나지 않는다."""
+    now, was = (re.sub(r"[│┃❯]", "", _squash(text)) for text in (screen, before))
+    needle = _squash(payload)[-_COMPOSE_TAIL:]
+    return (now.count(needle) > was.count(needle)
+            or len(_COMPOSE_CHIP_RE.findall(now)) > len(_COMPOSE_CHIP_RE.findall(was)))
+
+
+def _tui_composer_holds(shown, payload, before=""):
+    """입력칸 글(shown)이 우리가 붙인 글인가. before = 붙이기 앞에 입력칸에 있던 글."""
+    row, shown, ours = _squash(shown.split("\n")[0]), _squash(shown), _squash(payload)
+    if not shown or not ours or shown == _squash(before):
+        return False
+    if ours in shown or len(ours) >= _COMPOSE_TAIL and ours[-_COMPOSE_TAIL:] in shown:
+        return True
+    if len(_COMPOSE_CHIP_RE.findall(shown)) > len(_COMPOSE_CHIP_RE.findall(_squash(before))):
+        return True
+    return len(row) >= 8 and row in ours
+
+
+def _tui_chips(shown):
+    return len(_COMPOSE_CHIP_RE.findall(_squash(shown)))
+
+
+def _tui_had_composer(before):
+    """붙이기 앞에 입력칸이 보였는가. before = 그때의 화면. None 은 입력칸에 남은 우리 글에 이어 붙이는 때다."""
+    return before is None or _tui_submit_view(before)[0] == "composer"
+
+
+def _tui_block(screen, payload, pasted, *, before=None, reason="", unseen=False):
+    """막힌 글을 적어 두고 TuiDialogBlocked 를 올린다."""
+    same = _TUI_HELD.get("text") == payload
+    tries = (int(_TUI_HELD.get("tries") or 0) if same else 0) + bool(reason)
+    if tries >= _HELD_TRIES_MAX:
+        _TUI_HELD.clear()
+        raise RuntimeError(reason)
+    if same or pasted or not _TUI_HELD:  # 앞서 막힌 글의 기록을 뒤에 막힌 글이 덮지 않는다
+        pasted = max(pasted, int(_TUI_HELD.get("pasted") or 0)) if same else pasted
+        chips = int(_TUI_HELD.get("chips") or 0) if before is None else _tui_chips(_tui_submit_view(before)[1])
+        _TUI_HELD.clear()
+        _TUI_HELD.update(text=payload, pasted=pasted, submitted=False, tries=tries, unseen=unseen, chips=chips)
+    asks = _tui_pane_shows_choice_menu(screen) or re.search(r"(?m)^\W*Question \d+ of \d+", screen or "")
+    raise TuiDialogBlocked(reason or f"TUI {'선택' if asks else '승인'} 대기 중 — 키 주입 금지")
+
+
+def _tui_stop_if_dialog(payload, before, pasted):
+    """조각을 붙이기 바로 앞. 창이 떠 있으면 막는다. 있던 입력칸이 사라진 것도 창이 그 자리에 뜬 것이다."""
+    had = _tui_had_composer(before)
+    for attempt in range(_COMPOSE_GONE_TRIES):
+        if attempt:
+            time.sleep(0.1)  # 화면을 다시 그리는 한 장면일 수 있다
+        screen = _tui_capture_pane()
+        kind = _tui_submit_view(screen, payload)[0]
+        if kind == "dialog":
+            _tui_block(screen, payload, pasted, before=before)
+        if not (had and kind == "unknown"):  # composer gone
+            return
+    _tui_block(screen, payload, pasted, before=before, unseen=True)
+
+
+def _tui_wait_text_in_composer(payload, before, pasted):
+    """첫 제출키 앞. 붙인 글이 입력칸에 보일 때까지 3초 안에서 기다린다. 창이 뜨면 바로 막는다."""
+    was, had = _tui_submit_view(before, payload)[1], _tui_had_composer(before)
+    screen = kind = shown = ""
+    for attempt in range(_COMPOSE_WAIT_TRIES):
+        if attempt:
+            time.sleep(0.1)
+        screen = _tui_capture_pane()
+        kind, shown = _tui_submit_view(screen, payload)
+        if kind == "blank" or kind == "composer" and _tui_composer_holds(shown, payload, was):
+            return
+        if kind == "unknown" and not had and _tui_newly_drawn(screen, before, payload):
+            return
+        if kind == "dialog":
+            _tui_block(screen, payload, pasted, before=before)
+    if kind == "unknown":
+        _tui_block(screen, payload, pasted, before=before, unseen=True)
+    if _tui_composer_holds(shown, payload) or not shown and screen == before:
+        # 붙이기 전부터 같은 글이 있었거나, 빈 입력칸 화면이 한 글자도 안 바뀌었다. 창은 없으므로 전처럼 한 번 친다.
+        print(f"{LOG_KEY} 붙인 글이 새로 보이지 않는다 — 제출키를 한 번만 친다", file=sys.stderr)
+        return
+    _tui_block(screen, payload, pasted, before=before, reason="붙인 글이 입력칸에 보이지 않아 제출하지 않았습니다")
+
+
+def _tui_held_chunks(chunks, shown):
+    """막힌 글의 조각이 입력칸(shown)에 몇 개 남았는가. 0 = 없다. None = 남았지만 몇 개인지 모른다."""
+    pasted = min(int(_TUI_HELD.get("pasted") or 0), len(chunks))
+    tails = [_squash("".join(chunks[:count]))[-_COMPOSE_TAIL:] in _squash(shown) for count in range(1, pasted + 1)]
+    if not pasted or tails[-1]:
+        return pasted
+    chips = _tui_chips(shown) - int(_TUI_HELD.get("chips") or 0)
+    # 접힌 글은 [Pasted …] 표시로만 보인다.
+    if chips > 0:  # folded
+        return pasted if pasted == 1 or chips == pasted else None
+    if pasted > 1 and tails[-2]:  # 마지막 조각은 창이 삼켰다
+        return pasted - 1
+    return None if pasted > 1 and shown else 0
+
+
+def _tui_resume_chunk(payload, chunks, screen):
+    """막혔던 글을 몇 번째 조각부터 붙이면 되는가. 입력칸에 남은 조각은 다시 붙이지 않는다."""
+    held = str(_TUI_HELD.get("text") or "")
+    shown = _tui_submit_view(screen, held)[1]
+    if held != payload:
+        if _tui_held_chunks(list(_tui_paste_chunks(held)), shown) != 0:
+            if not _tui_is_native_slash_prompt(held):
+                raise RuntimeError("앞서 막힌 글이 입력칸에 남아 있습니다")
+            _tui_erase_compose(len(held))
+        _TUI_HELD.clear()
+        return 0
+    count = _tui_held_chunks(chunks, shown)
+    if count is None:
+        _TUI_HELD.clear()
+        raise RuntimeError("막힌 글이 입력칸에 일부만 남아 있습니다. 커서 창을 확인해 주세요")
+    _TUI_HELD["pasted"] = count
+    return count
+
+
+def _tui_dialog_mark(screen):
+    """같은 창인지 견줄 글. 질문 창은 질문을 넘기거나 보기를 골라도 같은 창이다."""
+    rows = [line.strip() for line in (screen or "").splitlines() if line.strip()]
+    head = next((i for i in range(len(rows) - 1, -1, -1) if _DIALOG_HEAD_RE.match(rows[i])), None)
+    if head is None:
+        return _tui_choice_signature(screen) or "unknown"
+    top = next((i for i in range(head - 1, -1, -1) if re.match(r"^┌?─{10,}", rows[i])), max(0, head - 4))
+    return "\n".join(rows[top:head]) + ("" if "Question" in rows[head] else rows[head])
+
+
+def _tell_dialog_first():
+    """「창에 먼저 답해 주세요」. 같은 창에는 한 번만 보낸다."""
+    try:
+        screen = _tui_capture_pane()
+        if not _tui_dialog_open(screen):
+            return
+        mark = _tui_dialog_mark(screen)
+        if _DIALOG_TOLD.get("mark") == mark:
+            return
+        _DIALOG_TOLD["mark"] = mark
+        deliver_mesh_event("report", HELD_BY_PROMPT_NOTICE.get(LANGUAGE.code) or HELD_BY_PROMPT_NOTICE["en"])
+    except Exception as exc:  # noqa: BLE001 — 안내를 못 보내도 글은 기다린다
+        print(f"{LOG_KEY} 창 먼저 안내 실패: {type(exc).__name__}", file=sys.stderr)
+
+
+def _hold_until_dialog_closes(done):
+    """창이 닫히거나 done() 이 참일 때까지 기다린다. 창을 다시 그리는 한 장면은 닫힌 것으로 보지 않는다."""
+    print(f"{LOG_KEY} 커서 창이 떠 있음 — 글이 기다린다", file=sys.stderr)
+    misses = 0
+    while misses < 2:
+        time.sleep(_DIALOG_HOLD_POLL_SEC)
+        if done() or not tui_session_alive():
+            break
+        misses = 0 if _tui_dialog_open(_tui_capture_pane()) else misses + 1
+    _DIALOG_TOLD.clear()
+
+
+def _tui_settle_submit(text, path):
+    """제출키를 친 직후 창이 떠서 들어갔는지 모르는 글. 창이 닫힌 뒤에도 입력칸에 남아 있으면 그때 한 번 낸다."""
+    payload = (text or "").rstrip("\n")
+    if _TUI_HELD.get("text") != payload or not _TUI_HELD.get("submitted"):
+        return
+    _hold_until_dialog_closes(lambda: _tui_submit_took(path, text))
+    with composer_lock():
+        kind, shown = _tui_submit_view(_tui_capture_pane(), payload)
+        if kind == "composer" and _tui_composer_holds(shown, payload) and not _tui_submit_took(path, text):
+            _tui_send_submit_key()
+        _TUI_HELD.clear()
+
+
 def _tui_prompt_visible_in_pane(screen, prompt):
     """입력칸(→ 줄)에 prompt 가 남아 있으면 True.
 
@@ -1121,8 +1729,9 @@ def _tui_confirm_submit(prompt, path=None):
         skip = _tui_layout_skip_keys(screen)
         placeholder = _tui_compose_is_placeholder(screen)
         native_slash = _tui_is_native_slash_prompt(prompt)
-        if approval or choice:
-            kind = "Approval" if approval else "선택"
+        dialog = SUBMIT_SCREEN_GUARD and _tui_submit_view(screen, prompt)[0] == "dialog"  # submit retry
+        if approval or choice or dialog:
+            kind = "Approval" if approval else "선택" if choice else "허가·질문"
             print(
                 f"{LOG_KEY} {kind} 오버레이 — 키 생략 ({attempt}/{retries})",
                 file=sys.stderr,
@@ -1177,10 +1786,11 @@ def _tui_confirm_submit(prompt, path=None):
     approval = _tui_pane_shows_approval_overlay(screen)
     choice = _tui_pane_shows_choice_menu(screen)
     started = _tui_repl_shows_turn_started(screen)
-    if approval:
-        raise RuntimeError("TUI 승인 대기 중 — 키 주입 금지")
-    if choice:
-        raise RuntimeError("TUI 선택 대기 중 — 키 주입 금지")
+    if approval or choice or SUBMIT_SCREEN_GUARD and _tui_submit_view(screen, prompt)[0] == "dialog":
+        # 제출키는 이미 쳤다. 들어갔는지는 창이 닫힌 뒤에 본다(_tui_settle_submit).
+        _TUI_HELD.clear()
+        _TUI_HELD.update(text=prompt, pasted=len(list(_tui_paste_chunks(prompt))), submitted=True)
+        raise TuiDialogBlocked(f"TUI {'선택' if choice else '승인'} 대기 중 — 키 주입 금지", submitted=True)
     if not stuck and _tui_prompt_queued_in_followups(screen, prompt):
         # 큐에 선 글은 지금 턴이 끝나면 TUI 가 스스로 돌린다. 실패가 아니다.
         print(
@@ -1334,6 +1944,8 @@ def drain_pending_jobs():
         except ValueError:
             pass
         dropped += 1
+    # 버린 글의 기록이 새 글을 막지 않게 한다.
+    _TUI_HELD.clear()  # drained
     return dropped
 
 
@@ -1708,7 +2320,8 @@ def handle_context_command(source="telegram"):
         time.sleep(min(max(TUI_SUBMIT_DELAY, 0.05), 0.2))
         screen = _tui_capture_pane()
         pct = parse_tui_context_percent(screen)
-    if _tui_context_result_overlay(screen):
+    if _tui_context_result_overlay(screen) and not (
+            SUBMIT_SCREEN_GUARD and _tui_submit_view(_tui_capture_pane())[0] == "dialog"):
         _tmux("send-keys", "-t", TMUX_PANE, "Escape")
         time.sleep(TUI_SUBMIT_DELAY)
         screen = _tui_capture_pane()
@@ -2369,40 +2982,58 @@ def _tui_paste_unlocked(prompt, *, interrupt=False):
     if getattr(_COMPOSER_LOCK_HELD, "auto_clear", False):
         if _context_guard_ready_to_clear(screen=screen) is None:
             raise RuntimeError("context-guard: state changed before paste")
-    if _tui_pane_shows_approval_overlay(screen):
-        raise RuntimeError("TUI 승인 대기 중 — 키 주입 금지")
-    if _tui_pane_shows_choice_menu(screen):
-        raise RuntimeError("TUI 선택 대기 중 — 키 주입 금지")
+    if _tui_dialog_open(screen):  # paste guard
+        _tui_block(screen, payload, 0)
     if interrupt:
         if _tui_pane_shows_running_stop_cue(screen):
             print(f"{LOG_KEY} busy stop — Ctrl+C 후 paste", file=sys.stderr)
             _tmux("send-keys", "-t", TMUX_PANE, "C-c")
             time.sleep(TUI_SUBMIT_DELAY)
             screen = _tui_capture_pane()
-            if _tui_pane_shows_approval_overlay(screen):
-                raise RuntimeError("TUI 승인 대기 중 — 키 주입 금지")
-            if _tui_pane_shows_choice_menu(screen):
-                raise RuntimeError("TUI 선택 대기 중 — 키 주입 금지")
+            if _tui_dialog_open(screen):
+                _tui_block(screen, payload, 0)
         else:
             print(f"{LOG_KEY} interrupt 요청이지만 stop cue 없음 — C-c 생략", file=sys.stderr)
-    if _tui_is_native_slash_prompt(payload):
+    chunks = list(_tui_paste_chunks(payload))
+    start = _tui_resume_chunk(payload, chunks, screen) if SUBMIT_SCREEN_GUARD and _TUI_HELD else 0
+    if start:
+        print(f"{LOG_KEY} 입력칸에 남은 글에 이어서 붙인다 ({start}/{len(chunks)})", file=sys.stderr)
+    elif _tui_is_native_slash_prompt(payload):
         # Hermes live: Space+/clear 는 /fleet-clear·/session-clear 스킬 팔레트.
         print(f"{LOG_KEY} TUI 슬래시 — Space 생략", file=sys.stderr)
+    elif SUBMIT_SCREEN_GUARD and _tui_submit_view(screen)[0] == "unknown":
+        print(f"{LOG_KEY} 입력칸이 안 보이는 화면 — Space 생략", file=sys.stderr)
     elif not _tui_layout_skip_keys(screen):
         _tmux("send-keys", "-t", TMUX_PANE, "Space")
         time.sleep(TUI_SUBMIT_DELAY)
     else:
         print(f"{LOG_KEY} Waiting 크롬 — Space 생략", file=sys.stderr)
-    for chunk in _tui_paste_chunks(payload):
-        if _tmux("load-buffer", "-", input_text=chunk).returncode:
+    before = None if start else screen
+    for number, chunk in enumerate(chunks[start:], start):
+        # T-261225-072: 이름 없는 버퍼는 같은 tmux 서버의 다른 붙이기와 섞인다. 조각마다 제 이름을 쓴다.
+        buffer = "cursor-paste-" + uuid.uuid4().hex
+        if _tmux("load-buffer", "-b", buffer, "-", input_text=chunk).returncode:
             raise RuntimeError("TUI paste buffer load failed; message not submitted")
-        if getattr(_COMPOSER_LOCK_HELD, "auto_clear", False):
-            if _context_guard_ready_to_clear() is None:
-                raise RuntimeError("context-guard: state changed before paste-buffer")
-        if _tmux("paste-buffer", "-p", "-t", TMUX_PANE).returncode:
-            raise RuntimeError("TUI paste failed; message not submitted")
+        try:
+            if getattr(_COMPOSER_LOCK_HELD, "auto_clear", False):
+                if _context_guard_ready_to_clear() is None:
+                    raise RuntimeError("context-guard: state changed before paste-buffer")
+            if SUBMIT_SCREEN_GUARD:
+                _tui_stop_if_dialog(payload, before, number)  # chunk guard
+            if _tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", TMUX_PANE).returncode:
+                raise RuntimeError("TUI paste failed; message not submitted")
+        except BaseException:
+            try:
+                _tmux("delete-buffer", "-b", buffer)  # 붙이지 못한 제 버퍼를 남기지 않는다
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         time.sleep(TUI_SUBMIT_DELAY)
+    if SUBMIT_SCREEN_GUARD:
+        _tui_wait_text_in_composer(payload, before, len(chunks))  # first submit
     _tui_send_submit_key()
+    _TUI_HELD.clear()
+    _DIALOG_TOLD.clear()
     _tui_confirm_submit(original, path)
 
 
@@ -4609,6 +5240,8 @@ def sync_question_pins(now=None):
     if not chat_id.isdecimal() or int(chat_id) <= 0:
         return None
     now = time.time() if now is None else now
+    if flood_gate_remaining() > 0:
+        return None  # T-261206-147: 쿨다운 중엔 부르지 않는다 — 재시도 상한도 깎지 않는다.
     chosen = None
     with _QUESTION_PIN_LOCK:
         store = _read_question_pin_store()
@@ -5031,6 +5664,8 @@ def tui_select_model(target):
         # 터미널에서 연 피커가 떠 있으면 닫고 팔레트 인자형으로 간다(피커 타이핑은 키를 삼킨다).
         _tui_close_model_picker()
         screen = _tui_capture_pane()
+    if SUBMIT_SCREEN_GUARD and _tui_submit_view(screen)[0] == "dialog":  # model guard
+        return False, "선택 화면이 떠 있습니다. 먼저 처리해 주세요."
     if not _tui_compose_is_placeholder(screen):
         return False, "입력칸에 글이 남아 있습니다. 지금은 모델을 바꿀 수 없습니다."
     # 우리가 여는 팔레트는 감시 티커가 다시 폰에 띄우지 않게 먼저 표시한다.
@@ -6005,6 +6640,8 @@ def _tui_followups_ready(screen):
     low = (screen or "").lower()
     if "follow-ups" not in low or "enter steer" not in low:
         return False
+    if SUBMIT_SCREEN_GUARD and _tui_submit_view(screen)[0] == "dialog":
+        return False
     if (_tui_pane_shows_approval_overlay(screen) or _tui_pane_shows_choice_menu(screen)
             or _tui_pane_shows_model_picker(screen)):
         return False
@@ -6073,8 +6710,17 @@ def maybe_busy_inject_telegram(text, source):
     baseline = len(read_transcript_rows(path)) if path else 0
     # T-260914-017: 중지키워드만 Ctrl+C. 일반 follow-up 은 줄서기(interrupt=False).
     stop = is_busy_stop_request(text)
+    if _TUI_HELD and not stop:  # queue order
+        _tell_dialog_first()
+        return False  # 앞서 막힌 글이 아직 안 들어갔다. 앞지르지도, 그 글 뒤에 이어 붙이지도 않는다.
     try:
         _tui_paste(text, interrupt=stop)
+    except TuiDialogBlocked as exc:
+        if not exc.submitted:
+            print(f"{LOG_KEY} busy 삽입 보류 — 큐로 넘김: {exc}", file=sys.stderr)
+            _tell_dialog_first()
+            return False
+        # 제출키는 쳤다. 들어갔는지는 이 글의 잡이 창이 닫힌 뒤에 본다(_tui_settle_submit).
     except Exception as exc:  # noqa: BLE001
         print(f"{LOG_KEY} busy 삽입 실패 — 큐로 넘김: {exc}", file=sys.stderr)
         return False
@@ -6123,12 +6769,20 @@ def process_job(source, text, meta=None):
         if path:
             bind_cursor_if_needed(path, baseline if injected else None)
         prior_path = Path(meta["path"]) if injected and meta.get("path") else None
+        if injected:
+            _tui_settle_submit(text, path)
         if not injected:
             if tui_session_alive():
                 prior_path = path
                 if path:
                     _tui_inflight_write(_inflight_payload(path, baseline, source, text, prior_path=prior_path))
-                _tui_paste(text, interrupt=False)
+                try:
+                    _tui_paste(text, interrupt=False)
+                except TuiDialogBlocked as exc:
+                    if not exc.submitted:
+                        _tui_inflight_clear()  # 아직 낸 글이 없다. worker_loop 가 대기열에 돌려놓는다.
+                        raise
+                    _tui_settle_submit(text, path)
                 submitted_to_tui = True
                 path = resolve_active_transcript_path(prior_path, text) or newest_transcript_path() or path
                 # /clear 뒤 새 일기장으로 갈리면 옛 baseline 을 가져가면
@@ -6384,6 +7038,9 @@ def _relay_after_job_failure(exc):
             harvested = harvest_orphaned_finals(path)
     except Exception as recovery_exc:
         print(f"{LOG_KEY} failure harvest: {type(recovery_exc).__name__}", file=sys.stderr)
+    if isinstance(exc, TuiDialogBlocked):
+        _tell_dialog_first()  # The text is back in the queue; do not ask for a resend.
+        return harvested
     blocked_by_prompt = "승인 대기" in str(exc) or "키 주입 금지" in str(exc) or "선택 대기" in str(exc)
     if blocked_by_prompt:
         # No key reached the screen. Say so once; the user decides when to resend.
@@ -6402,15 +7059,31 @@ def _relay_after_job_failure(exc):
     return 0
 
 
+def _requeue_front(job):
+    """막힌 글을 대기열 맨 앞에 돌려놓는다. 뒤에 온 글이 앞지르지 않고, /clear 는 다른 대기 글처럼 버린다."""
+    with JOBS.mutex:
+        JOBS.queue.appendleft(job)
+        JOBS.unfinished_tasks += 1
+        JOBS.not_empty.notify()
+    health_mark(last_enqueue_at=time.time(), enqueued=1)
+
+
 def worker_loop():
     while True:
         source, text, meta = JOBS.get()
+        held = False
         try:
             process_job(source, text, meta)
+        except TuiDialogBlocked as exc:  # hold the text
+            held = True
+            _requeue_front((source, text, meta))
+            _relay_after_job_failure(exc)
         except Exception as exc:  # noqa: BLE001
             _relay_after_job_failure(exc)
         finally:
             JOBS.task_done()
+        if held:
+            _hold_until_dialog_closes(JOBS.empty)
 
 
 def safe_filename_part(value):
@@ -6837,6 +7510,9 @@ def telegram_poller():
             long_poll_timeout=GETUPDATES_LONG_POLL_SEC,
         )
         if not res or not res.get("ok"):
+            if _FLOOD_GATE_KEYS and res and res.get("error_code") == 429:
+                _poll_flood_wait(res.get("retry_after") or 0)
+                continue
             _record_poll_failure()
             continue
         _record_poll_success()
@@ -6883,7 +7559,7 @@ def send_typing_now():
     if DRY_RUN or not API:
         return {"ok": True, "result": "dry_run"}
     res = tg("sendChatAction", timeout=5, chat_id=CHAT_ID, action="typing")
-    if not res.get("ok"):
+    if not res.get("ok") and flood_gate_remaining() <= 0:  # 쿨다운 중 버림은 tg() 가 1분에 1줄만 적는다
         desc = str(res.get("description") or res.get("error") or "")[:80]
         print(f"{LOG_KEY} typing 실패 ok={res.get('ok')} {desc}", file=sys.stderr)
     return res
@@ -6920,6 +7596,9 @@ def main():
         flush=True,
     )
     global _WORKER_THREAD
+    # T-261206-147: 429 공유 쿨다운. CURSOR_BRIDGE_FLOOD_GATE=0 이면 켜지지 않는다(예전 동작).
+    if not DRY_RUN:
+        enable_shared_flood_gate()
     _WORKER_THREAD = threading.Thread(target=worker_loop, name="cub-worker", daemon=True)
     _WORKER_THREAD.start()
     health_mark(worker_alive=True)

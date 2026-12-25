@@ -2,6 +2,10 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/cursor-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **Security update (0.4.13):** In 0.4.12 and older, a message sent while Cursor showed a permission prompt or a question could answer it. Update the files, then restart the bridge.
+
+> **New here? Cursor's command-line tool is now Grok Build.** [It was renamed on November 30, 2026](https://grok.com/news/cursor-is-now-grok-build), and a fresh `cursor-agent` install gives you Grok Build. This bridge is for people who still run the old Cursor CLI. It cannot read Grok Build's answers. With Grok Build, use the [Grok Telegram Bridge](https://github.com/ssamssae/grok-telegram-bridge) or the [Unified Bridge](https://github.com/ssamssae/unified-bridge). This is planned to be the last release of this bridge.
+
 > **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
 
 Text your own private Telegram bot, and the message runs as a Cursor turn on
@@ -12,6 +16,15 @@ Bridge](https://github.com/ssamssae/claude-telegram-bridge), the [Codex Telegram
 Bridge](https://github.com/ssamssae/codex-telegram-bridge), and the [Grok
 Telegram Bridge](https://github.com/ssamssae/grok-telegram-bridge), but it does
 not share sessions or credentials with any of them.
+
+## New in 0.4.13
+
+A message from your phone no longer answers a permission prompt or a question
+that is on the Cursor screen. The bridge looks at the screen before it pastes and
+before it presses Enter. If a prompt is open, your message waits, you get one
+note, and the message goes in once after you answer the prompt.
+`CUB_SUBMIT_SCREEN_GUARD=0` turns the check off. See the
+[release notes](RELEASE_NOTES-0.4.13.md).
 
 ## New in 0.4.12
 

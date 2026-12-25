@@ -337,6 +337,19 @@ def resolve_cursor_bin(config: dict[str, str], which: Which) -> str | None:
     return None
 
 
+GROK_BUILD_HELP = (
+    "This cursor-agent is Grok Build, the new name of Cursor's CLI since November 30, 2026. "
+    "This bridge reads only what the old Cursor CLI writes, so no answer would reach your phone. "
+    "Use https://github.com/ssamssae/grok-telegram-bridge or https://github.com/ssamssae/unified-bridge. "
+    "If you still have the old Cursor CLI, set CUB_CURSOR_BIN to its full path."
+)
+
+
+def is_grok_build(cursor_bin: str, run: RunCommand) -> bool:
+    """True when cursor-agent is Grok Build: it prints `grok 2.0.25 (...)`, the old CLI prints a date like 2026.12.15."""
+    return (run([cursor_bin, "--version"]).stdout or "").strip().lower().startswith("grok")
+
+
 def service_path(tmux_bin: str | None, cursor_bin: str | None) -> str:
     """PATH for the service: launchd and systemd start with a minimal one, but the bridge calls tmux by name."""
     entries: list[str] = []
@@ -897,7 +910,10 @@ def _setup(options: SetupOptions, *, existing: dict[str, str], tmux_bin: str | N
     if options.language not in {"en", "ko"}:
         raise SetupError("language must be en or ko")
     if not cursor_bin:
-        raise SetupError("cursor-agent not found on PATH. Install Cursor's CLI, log in once, then run setup again.")
+        raise SetupError("cursor-agent not found on PATH. This bridge needs the old Cursor CLI. A new install gives you "
+                         "Grok Build: use https://github.com/ssamssae/grok-telegram-bridge with it.")
+    if is_grok_build(cursor_bin, run):
+        raise SetupError(GROK_BUILD_HELP)
     if not tmux_bin and options.like_author:
         raise SetupError("the author's setup needs tmux. Install it (macOS: brew install tmux), then run setup again.")
 
@@ -1013,6 +1029,9 @@ def attach_command(
         cursor_bin = resolve_cursor_bin(config, which)
         if not cursor_bin:
             fail(f"cursor-agent not found on PATH; install Cursor's CLI, then run {ATTACH_COMMAND} again")
+            return 2
+        if is_grok_build(cursor_bin, run):
+            fail(GROK_BUILD_HELP)
             return 2
         try:
             start_cursor_session(tmux_bin=tmux_bin, socket=socket, session=session, cursor_bin=cursor_bin, run=run,
@@ -1255,7 +1274,9 @@ def doctor(
         doctor_telegram(report, token, offline=offline, api_call=api_call)
 
     cursor_bin = resolve_cursor_bin(config, which)
-    if cursor_bin:
+    if cursor_bin and is_grok_build(cursor_bin, run):
+        report.fail(f"cursor-agent: {cursor_bin}. {GROK_BUILD_HELP}")
+    elif cursor_bin:
         report.ok(f"cursor-agent: {cursor_bin}")
     else:
         report.fail(f"cursor-agent not found ({config.get('CUB_CURSOR_BIN') or 'cursor-agent'}); install Cursor's "
