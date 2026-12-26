@@ -6,7 +6,9 @@
 
 ## 시작하기
 
-먼저 Cursor CLI를 설치하고 로그인하세요. 운영체제와 터미널 준비 사항은 설치한 버전의 전체 README를 확인하세요.
+**옛 Cursor CLI를 계속 쓰는 분을 위한 브릿지입니다.** 지금 `cursor-agent`를 새로 설치하면 Grok Build가 깔립니다. 이 브릿지는 Grok Build의 답을 읽지 못합니다. Grok Build에서는 [Grok Telegram Bridge](https://product.kangdaejong.com/grok-telegram-bridge/?lang=ko)를 쓰세요.
+
+옛 Cursor CLI에 로그인되어 있는지 먼저 확인하세요. 운영체제와 터미널 준비 사항은 설치한 버전의 전체 README를 확인하세요.
 
 
 ```sh
